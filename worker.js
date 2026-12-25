@@ -18,7 +18,8 @@
 //   - POST /api/internal/sms-optout            runner-only STOP/invalid sync
 //   - *    /api/internal/foreup/*              runner-only ForeUp egress proxy
 //   - everything else                          static assets in ui/
-//   - scheduled cron                           dispatch the GH monitor workflow
+//   - scheduled cron                           dispatch the GH monitor workflow,
+//                                              plus a daily workflow re-enable
 
 export default {
   async fetch(request, env) {
@@ -93,6 +94,10 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    if (event.cron === KEEPALIVE_CRON) {
+      ctx.waitUntil(keepWorkflowsEnabled(env));
+      return;
+    }
     ctx.waitUntil(dispatchMonitor(env));
   },
 };
@@ -168,8 +173,8 @@ async function postDispatch(env) {
   });
 }
 
-async function enableWorkflows(env) {
-  for (const wf of SCHEDULED_WORKFLOWS) {
+async function enableWorkflows(env, workflows = SCHEDULED_WORKFLOWS) {
+  for (const wf of workflows) {
     const resp = await fetch(`${GH_REPO_API}/actions/workflows/${wf}/enable`, {
       method: "PUT",
       headers: ghHeaders(env),
@@ -180,6 +185,34 @@ async function enableWorkflows(env) {
       console.error(`enable ${wf} failed:`, resp.status, await resp.text());
     }
   }
+}
+
+// Must match the daily entry in wrangler.jsonc's triggers.crons.
+const KEEPALIVE_CRON = "17 9 * * *";
+
+// The 422 path in dispatchMonitor only notices when monitor.yml is disabled.
+// If GitHub disables heartbeat.yml alone, dispatches keep succeeding and the
+// alarm stays off unnoticed, so enable both daily whatever their state. A
+// workflow someone disabled by hand is left alone.
+async function keepWorkflowsEnabled(env) {
+  if (!env.GH_DISPATCH_TOKEN) {
+    console.error("GH_DISPATCH_TOKEN not configured — skipping keepalive");
+    return;
+  }
+  const workflows = [];
+  for (const wf of SCHEDULED_WORKFLOWS) {
+    const resp = await fetch(`${GH_REPO_API}/actions/workflows/${wf}`, {
+      headers: ghHeaders(env),
+    });
+    if (!resp.ok) {
+      console.error(`state of ${wf} unknown:`, resp.status, await resp.text());
+    } else if ((await resp.json()).state === "disabled_manually") {
+      console.log(`${wf} was disabled by hand; leaving it off`);
+      continue;
+    }
+    workflows.push(wf);
+  }
+  await enableWorkflows(env, workflows);
 }
 
 async function dispatchMonitor(env) {
